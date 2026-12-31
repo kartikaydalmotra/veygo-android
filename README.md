@@ -82,3 +82,105 @@ Each developer must configure their own Firebase project before running the appl
 
 Configure the PHP backend URL and required API settings before using application features that depend on the backend.
 
+
+<!-- VEYGO_SCREENSHOTS_START -->
+
+# VEYGO Application Gallery
+
+## Branding & Authentication
+### startup screen.png
+
+![VEYGO](assets/screenshots/startup%20screen.png)
+
+### login screen.png
+
+![VEYGO](assets/screenshots/login%20screen.png)
+
+### passenger login.png
+
+![VEYGO](assets/screenshots/passenger%20login.png)
+
+## Passenger Application
+
+### passenger dashboard.png
+
+![VEYGO](assets/screenshots/passenger%20dashboard.png)
+
+### passenger choose location.png
+
+![VEYGO](assets/screenshots/passenger%20choose%20location.png)
+
+### passenger location map.png
+
+![VEYGO](assets/screenshots/passenger%20location%20map.png)
+
+### passenger booking screen.png
+
+![VEYGO](assets/screenshots/passenger%20booking%20screen.png)
+
+### passenger booking confirmation.png
+
+![VEYGO](assets/screenshots/passenger%20booking%20confirmation.png)
+
+### passenger booking confirmation 2.png
+
+![VEYGO](assets/screenshots/passenger%20booking%20confirmation%202.png)
+
+### passenger finding ride.png
+
+![VEYGO](assets/screenshots/passenger%20finding%20ride.png)
+
+### passenger ride page.png
+
+![VEYGO](assets/screenshots/passenger%20ride%20page.png)
+
+### passenger rides.png
+
+![VEYGO](assets/screenshots/passenger%20rides.png)
+
+### passenger wallet.png
+
+![VEYGO](assets/screenshots/passenger%20wallet.png)
+
+### passenger account section.png
+
+![VEYGO](assets/screenshots/passenger%20account%20section.png)
+
+## Driver Application
+
+### driver dashboard.png
+
+![VEYGO](assets/screenshots/driver%20dashboard.png)
+
+### driver ride request.png
+
+![VEYGO](assets/screenshots/driver%20ride%20request.png)
+
+### driver pickup page.png
+
+![VEYGO](assets/screenshots/driver%20pickup%20page.png)
+
+### driver ride confirmtion.png
+
+![VEYGO](assets/screenshots/driver%20ride%20confirmtion.png)
+
+### driver otp confirmation.png
+
+![VEYGO](assets/screenshots/driver%20otp%20confirmation.png)
+
+### driver ride completed.png
+
+![VEYGO](assets/screenshots/driver%20ride%20completed.png)
+
+### driver earnings.png
+
+![VEYGO](assets/screenshots/driver%20earnings.png)
+
+## Backend Architecture
+
+### veygo backend plugins.png
+
+![VEYGO](assets/screenshots/veygo%20backend%20plugins.png)
+
+<!-- VEYGO_SCREENSHOTS_END -->
+
