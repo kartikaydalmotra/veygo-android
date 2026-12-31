@@ -1,0 +1,1053 @@
+import 'package:flutter/material.dart';
+import 'package:go_router/go_router.dart';
+import 'package:latlong2/latlong.dart';
+
+import '../../../../core/theme/app_theme.dart';
+import '../../../../services/location_service.dart';
+
+import 'dart:math';
+import 'dart:convert';
+
+import '../../../../services/auth_service.dart';
+
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+
+import '../../../../services/booking_service.dart';
+import '../../../../services/wallet_service.dart';
+import '../../../../models/wallet_model.dart';
+import '../../../../core/network/api_client.dart';
+import '../../../../services/campus_location_service.dart';
+import 'campus_location_picker.dart';
+import '../passenger_footer.dart';
+import '../my_rides/ride_status_screen.dart';
+
+class BookingScreen extends StatefulWidget {
+  final String initialVehicle;
+  final bool scheduled;
+  final bool? choosePickup;
+  const BookingScreen({
+    super.key,
+    this.initialVehicle = 'bike',
+    this.scheduled = false,
+    this.choosePickup,
+  });
+
+  @override
+  State<BookingScreen> createState() => _BookingScreenState();
+}
+
+class _BookingScreenState extends State<BookingScreen> {
+  final BookingService _bookingService = BookingService();
+
+  LatLng? _pickup;
+  LatLng? _drop;
+
+  String _vehicle = 'bike';
+  String _pickupType = 'now';
+
+  int _passengers = 1;
+
+  DateTime? _scheduledAt;
+
+  bool _loading = false;
+  bool _confirmingPayment = false;
+  String? _walletRequestKey;
+  String? _walletRequestFingerprint;
+  int? _walletRequestGeneration;
+
+  static const _retryStorage = FlutterSecureStorage();
+
+  Future<String> _persistentWalletKey(
+    String fingerprint,
+    int generation,
+  ) async {
+    final api = ApiClient.instance;
+    final token = await api.getToken();
+
+    if (token == null || !api.isAuthenticationCurrent(generation)) {
+      throw Exception('Please sign in again.');
+    }
+
+    final user = await AuthService().getCurrentUser();
+
+    if (!api.isAuthenticationCurrent(generation)) {
+      throw Exception('Authentication session changed.');
+    }
+
+    final storageKey = 'veygo_pending_wallet_booking_v2_${user.id}';
+
+    final raw = await _retryStorage.read(key: storageKey);
+
+    if (!api.isAuthenticationCurrent(generation)) {
+      throw Exception('Authentication session changed.');
+    }
+
+    if (raw != null) {
+      final saved = jsonDecode(raw);
+
+      if (saved is! Map) {
+        throw Exception('Pending booking requires verification.');
+      }
+
+      if (saved['account'] != user.id || saved['fingerprint'] != fingerprint) {
+        throw Exception(
+          'An earlier wallet booking is unresolved. '
+          'Check My Rides before continuing.',
+        );
+      }
+
+      final key = saved['key'];
+
+      if (key is String && RegExp(r'^[a-f0-9]{64}$').hasMatch(key)) {
+        return key;
+      }
+
+      throw Exception('Pending booking requires verification.');
+    }
+
+    final key = _newWalletRequestKey();
+
+    await _retryStorage.write(
+      key: storageKey,
+      value: jsonEncode({
+        'account': user.id,
+        'fingerprint': fingerprint,
+        'key': key,
+      }),
+    );
+
+    if (!api.isAuthenticationCurrent(generation)) {
+      throw Exception('Authentication session changed.');
+    }
+
+    return key;
+  }
+
+  String _newWalletRequestKey() {
+    final random = Random.secure();
+
+    return List.generate(
+      32,
+      (_) => random.nextInt(256).toRadixString(16).padLeft(2, '0'),
+    ).join();
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    if (['bike', 'auto', 'car'].contains(widget.initialVehicle)) {
+      _vehicle = widget.initialVehicle;
+    }
+    _pickupType = widget.scheduled ? 'scheduled' : 'now';
+    if (widget.choosePickup != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _chooseLocation(isPickup: widget.choosePickup!);
+      });
+    }
+  }
+
+  // CALCULATE RIDE DISTANCE
+
+  double get _distanceKm {
+    if (_pickup == null || _drop == null) return 0;
+
+    return LocationService.distanceBetween(
+      startLatitude: _pickup!.latitude,
+      startLongitude: _pickup!.longitude,
+      endLatitude: _drop!.latitude,
+      endLongitude: _drop!.longitude,
+    );
+  }
+
+  // CALCULATE ESTIMATED FARE
+
+  double get _estimatedFare {
+    if (_pickup == null || _drop == null) return 0;
+
+    switch (_vehicle) {
+      case 'bike':
+        return 13 + (5 * _distanceKm);
+
+      case 'auto':
+        return 15 + (5 * _distanceKm);
+
+      case 'car':
+        return 40 + (10 * _distanceKm);
+
+      default:
+        return 0;
+    }
+  }
+
+  // SELECT PICKUP OR DESTINATION
+
+  bool _choosingLocation = false;
+
+  Future<void> _chooseLocation({required bool isPickup}) async {
+    if (!mounted || _choosingLocation || _loading) {
+      return;
+    }
+
+    _choosingLocation = true;
+
+    try {
+      final selected = await showModalBottomSheet<LatLng>(
+        context: context,
+        isScrollControlled: true,
+        useSafeArea: true,
+        enableDrag: false,
+        isDismissible: true,
+        backgroundColor: Colors.white,
+        clipBehavior: Clip.antiAlias,
+        shape: const RoundedRectangleBorder(
+          borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+        ),
+        builder: (sheetContext) {
+          return Padding(
+            padding: EdgeInsets.only(
+              bottom: MediaQuery.viewInsetsOf(sheetContext).bottom,
+            ),
+            child: FractionallySizedBox(
+              heightFactor: 0.94,
+              child: CampusLocationPicker(
+                title: isPickup
+                    ? 'Choose pickup location'
+                    : 'Choose destination',
+                initialLocation: isPickup ? _pickup : _drop,
+                allowCurrentLocation: isPickup,
+              ),
+            ),
+          );
+        },
+      );
+
+      if (!mounted || selected == null) return;
+
+      setState(() {
+        if (isPickup) {
+          _pickup = selected;
+        } else {
+          _drop = selected;
+        }
+      });
+    } finally {
+      _choosingLocation = false;
+    }
+  }
+
+  // DISPLAY PLACE NAME INSTEAD OF COORDINATES
+
+  String _locationLabel(LatLng? point) {
+    if (point == null) {
+      return 'Select a location on the map';
+    }
+
+    return CampusLocationService.resolve(point);
+  }
+
+  // SEND PLACE NAME AND INTERNAL GPS COORDINATES
+
+  Map<String, dynamic> _locationPayload(LatLng point) {
+    return {
+      'name': CampusLocationService.resolve(point),
+      'lat': point.latitude,
+      'lng': point.longitude,
+    };
+  }
+
+  // SELECT SCHEDULED PICKUP DATE AND TIME
+
+  Future<void> _chooseSchedule() async {
+    final now = DateTime.now();
+
+    final date = await showDatePicker(
+      context: context,
+      initialDate: _scheduledAt ?? now.add(const Duration(hours: 1)),
+      firstDate: now,
+      lastDate: now.add(const Duration(days: 30)),
+    );
+
+    if (date == null || !mounted) return;
+
+    final time = await showTimePicker(
+      context: context,
+      initialTime: _scheduledAt != null
+          ? TimeOfDay.fromDateTime(_scheduledAt!)
+          : TimeOfDay.fromDateTime(now.add(const Duration(hours: 1))),
+    );
+
+    if (time == null || !mounted) return;
+
+    final selected = DateTime(
+      date.year,
+      date.month,
+      date.day,
+      time.hour,
+      time.minute,
+    );
+
+    if (!selected.isAfter(DateTime.now())) {
+      _showMessage('Please select a future pickup time.');
+
+      return;
+    }
+
+    setState(() {
+      _scheduledAt = selected;
+    });
+  }
+
+  // FORMAT SCHEDULED PICKUP TIME
+
+  String _scheduleLabel() {
+    if (_scheduledAt == null) {
+      return 'Choose date and time';
+    }
+
+    final date = MaterialLocalizations.of(context)
+        .formatMediumDate(_scheduledAt!);
+
+    final time = TimeOfDay.fromDateTime(_scheduledAt!).format(context);
+
+    return '$date at $time';
+  }
+
+  // CONFIRM AND SUBMIT BOOKING
+
+  Future<void> _confirmBooking() async {
+    if (_loading || _confirmingPayment) return;
+
+    if (_pickup == null || _drop == null) {
+      _showMessage('Please select pickup and destination.');
+
+      return;
+    }
+
+    if (_distanceKm < 0.01) {
+      _showMessage('Pickup and destination must be different.');
+
+      return;
+    }
+
+    if (_pickupType == 'scheduled') {
+      if (_scheduledAt == null) {
+        _showMessage('Please choose your scheduled pickup date and time.');
+
+        return;
+      }
+
+      if (!_scheduledAt!.isAfter(DateTime.now())) {
+        _showMessage('Scheduled pickup time must be in the future.');
+
+        return;
+      }
+    }
+
+    final api = ApiClient.instance;
+    final generation = api.authenticationGeneration;
+
+    setState(() => _confirmingPayment = true);
+
+    WalletModel? wallet;
+
+    try {
+      wallet = await WalletService(generation: generation).balance();
+    } catch (_) {
+      // Cash remains available if wallet lookup fails.
+    }
+
+    if (!mounted) return;
+
+    if (!api.isAuthenticationCurrent(generation)) {
+      setState(() => _confirmingPayment = false);
+      _showMessage('Please sign in again.');
+      return;
+    }
+
+    final canUseWallet =
+        wallet != null &&
+        wallet.ridePaymentEnabled &&
+        wallet.status == 'active' &&
+        wallet.availablePaise > 0;
+
+    String selectedPayment = 'cash';
+
+    final confirmed = await showModalBottomSheet<bool>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.white,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+      ),
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (context, updatePayment) => SafeArea(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.all(24),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                const Text(
+                  'Confirm your ride',
+                  style: TextStyle(fontSize: 24, fontWeight: FontWeight.w800),
+                ),
+                ListTile(
+                  leading: Image.asset(
+                    'assets/images/passenger_$_vehicle.png',
+                    width: 48,
+                  ),
+                  title: Text(_vehicle.toUpperCase()),
+                  subtitle: Text('$_passengers passenger(s)'),
+                ),
+                const Divider(),
+                ListTile(
+                  leading: const Icon(
+                    Icons.my_location,
+                    color: AppTheme.greenDark,
+                  ),
+                  title: const Text('Pickup'),
+                  subtitle: Text(_locationLabel(_pickup)),
+                ),
+                ListTile(
+                  leading: const Icon(Icons.location_on),
+                  title: const Text('Destination'),
+                  subtitle: Text(_locationLabel(_drop)),
+                ),
+                ListTile(
+                  title: const Text('Pickup time'),
+                  trailing: Text(
+                    _pickupType == 'scheduled' ? _scheduleLabel() : 'Ride now',
+                  ),
+                ),
+                ListTile(
+                  title: const Text('Distance estimate'),
+                  trailing: Text('${_distanceKm.toStringAsFixed(2)} km'),
+                ),
+                const Text(
+                  'Payment method',
+                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800),
+                ),
+                ListTile(
+                  leading: const Icon(Icons.payments_outlined),
+                  title: const Text('Cash'),
+                  subtitle: const Text('Pay your driver'),
+                  trailing: Icon(
+                    selectedPayment == 'cash'
+                        ? Icons.check_circle
+                        : Icons.radio_button_unchecked,
+                    color: AppTheme.greenDark,
+                  ),
+                  onTap: () => updatePayment(() => selectedPayment = 'cash'),
+                ),
+                ListTile(
+                  enabled: canUseWallet,
+                  leading: const Icon(Icons.account_balance_wallet_outlined),
+                  title: const Text('Veygo Wallet'),
+                  subtitle: Text(
+                    wallet == null
+                        ? 'Wallet unavailable'
+                        : '${walletMoney(wallet.availablePaise)} available'
+                              '${canUseWallet ? ' - development only' : ' - disabled'}',
+                  ),
+                  trailing: Icon(
+                    selectedPayment == 'wallet'
+                        ? Icons.check_circle
+                        : Icons.radio_button_unchecked,
+                    color: AppTheme.greenDark,
+                  ),
+                  onTap: canUseWallet
+                      ? () => updatePayment(() => selectedPayment = 'wallet')
+                      : null,
+                ),
+                if (selectedPayment == 'wallet')
+                  const Text(
+                    'The server reserves the ride fare. '
+                    'It is deducted on completion or released '
+                    'on eligible cancellation.',
+                  ),
+                const Divider(),
+                ListTile(
+                  title: const Text('Estimated total'),
+                  trailing: Text(
+                    '₹${_estimatedFare.toStringAsFixed(0)}',
+                    style: const TextStyle(
+                      fontSize: 24,
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                ),
+                const Text(
+                  'Final fare is calculated by the server using road distance.',
+                ),
+                const SizedBox(height: 16),
+                ElevatedButton(
+                  style: ElevatedButton.styleFrom(
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(22),
+                    ),
+                  ),
+                  onPressed: () => Navigator.pop(dialogContext, true),
+                  child: const Text('Confirm and book ride'),
+                ),
+                TextButton(
+                  onPressed: () => Navigator.pop(dialogContext, false),
+                  child: const Text('Edit trip'),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+
+    if (!mounted) return;
+
+    setState(() => _confirmingPayment = false);
+
+    if (confirmed != true) return;
+
+    if (!api.isAuthenticationCurrent(generation)) {
+      _showMessage('Please sign in again.');
+      return;
+    }
+
+    final fingerprint = [
+      _locationPayload(_pickup!),
+      _locationPayload(_drop!),
+      _vehicle,
+      _passengers,
+      _pickupType,
+      _scheduledAt?.toIso8601String(),
+    ].toString();
+
+    if (selectedPayment == 'wallet') {
+      if (_walletRequestKey == null ||
+          _walletRequestFingerprint != fingerprint ||
+          _walletRequestGeneration != generation) {
+        _walletRequestKey = _newWalletRequestKey();
+        _walletRequestFingerprint = fingerprint;
+        _walletRequestGeneration = generation;
+      }
+    }
+
+    setState(() {
+      _loading = true;
+    });
+
+    try {
+      if (selectedPayment == 'wallet') {
+        _walletRequestKey = await _persistentWalletKey(fingerprint, generation);
+      } else {
+        final user = await AuthService().getCurrentUser();
+
+        final pending = await _retryStorage.read(
+          key: 'veygo_pending_wallet_booking_v2_${user.id}',
+        );
+
+        if (pending != null) {
+          throw Exception(
+            'An earlier wallet booking is unresolved. '
+            'Check My Rides before creating another ride.',
+          );
+        }
+      }
+
+      if (!mounted || !api.isAuthenticationCurrent(generation)) {
+        throw Exception('Authentication session changed.');
+      }
+
+      final ride = await _bookingService.createBooking(
+        pickup: _locationPayload(_pickup!),
+        drop: _locationPayload(_drop!),
+        vehicle: _vehicle,
+        passengers: _passengers,
+        rideType: _pickupType,
+        paymentMethod: selectedPayment,
+        bookingRequestKey: selectedPayment == 'wallet'
+            ? _walletRequestKey
+            : null,
+        scheduledAt: _pickupType == 'scheduled'
+            ? _scheduledAt!.toIso8601String()
+            : null,
+      );
+
+      if (!mounted) return;
+
+      if (selectedPayment == 'wallet' &&
+          api.isAuthenticationCurrent(generation)) {
+        final user = await AuthService().getCurrentUser();
+
+        if (api.isAuthenticationCurrent(generation)) {
+          await _retryStorage.delete(
+            key: 'veygo_pending_wallet_booking_v2_${user.id}',
+          );
+        }
+      }
+
+      if (!mounted) return;
+
+      _walletRequestKey = null;
+      _walletRequestFingerprint = null;
+      _walletRequestGeneration = null;
+
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Booking request submitted.')),
+      );
+
+      if (ride.id <= 0) {
+        context.go('/passenger-rides');
+      } else {
+        await Navigator.push(
+          context,
+          MaterialPageRoute<void>(builder: (_) => RideStatusScreen(ride: ride)),
+        );
+        if (mounted) context.go('/passenger-rides');
+      }
+    } catch (error) {
+      if (!mounted) return;
+
+      _showMessage(error.toString().replaceFirst('Exception: ', ''));
+    } finally {
+      if (mounted) {
+        setState(() {
+          _loading = false;
+        });
+      }
+    }
+  }
+
+  // DISPLAY MESSAGE
+
+  void _showMessage(String message) {
+    ScaffoldMessenger.of(context)
+        .showSnackBar(SnackBar(content: Text(message)));
+  }
+
+  // BOOKING SCREEN UI
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      bottomNavigationBar: _loading ? null : const PassengerFooter(index: 1),
+      appBar: AppBar(title: const Text('Book a Ride')),
+      body: SafeArea(
+        child: AbsorbPointer(
+          absorbing: _loading || _confirmingPayment,
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.all(20),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  'Where are you going?',
+                  style: TextStyle(
+                    fontSize: 23,
+                    fontWeight: FontWeight.w800,
+                    color: AppTheme.heading,
+                  ),
+                ),
+
+                const SizedBox(height: 7),
+
+                const Text(
+                  'Choose locations within GNDU campus.',
+                  style: TextStyle(color: AppTheme.secondaryText),
+                ),
+
+                const SizedBox(height: 22),
+
+                // PICKUP LOCATION
+                _LocationTile(
+                  title: 'Pickup location',
+                  value: _locationLabel(_pickup),
+                  icon: Icons.my_location,
+                  onTap: () => _chooseLocation(isPickup: true),
+                ),
+
+                const SizedBox(height: 12),
+
+                Align(
+                  alignment: Alignment.centerRight,
+                  child: TextButton.icon(
+                    onPressed: _loading || (_pickup == null && _drop == null)
+                        ? null
+                        : () => setState(() {
+                            final previous = _pickup;
+                            _pickup = _drop;
+                            _drop = previous;
+                          }),
+                    icon: const Icon(Icons.swap_vert),
+                    label: const Text('Swap locations'),
+                  ),
+                ),
+
+                // DESTINATION
+                _LocationTile(
+                  title: 'Destination',
+                  value: _locationLabel(_drop),
+                  icon: Icons.location_on_outlined,
+                  onTap: () => _chooseLocation(isPickup: false),
+                ),
+
+                const SizedBox(height: 25),
+
+                // VEHICLE SELECTION
+                const Text(
+                  'Choose vehicle',
+                  style: TextStyle(
+                    fontSize: 18,
+                    fontWeight: FontWeight.w800,
+                    color: AppTheme.heading,
+                  ),
+                ),
+
+                const SizedBox(height: 12),
+
+                Row(
+                  children: [
+                    for (final vehicle in ['bike', 'auto', 'car'])
+                      Expanded(
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 3),
+                          child: InkWell(
+                            onTap: () => setState(() => _vehicle = vehicle),
+                            child: Container(
+                              padding: const EdgeInsets.all(8),
+                              decoration: BoxDecoration(
+                                color: _vehicle == vehicle
+                                    ? AppTheme.background
+                                    : AppTheme.white,
+                                borderRadius: BorderRadius.circular(16),
+                                border: Border.all(
+                                  color: _vehicle == vehicle
+                                      ? AppTheme.green
+                                      : AppTheme.border,
+                                  width: 2,
+                                ),
+                              ),
+                              child: Column(
+                                children: [
+                                  Image.asset(
+                                    'assets/images/passenger_$vehicle.png',
+                                    height: 44,
+                                  ),
+                                  Text(
+                                    vehicle.toUpperCase(),
+                                    style: const TextStyle(
+                                      fontWeight: FontWeight.bold,
+                                    ),
+                                  ),
+                                  Text(
+                                    vehicle == 'bike'
+                                        ? 'From ₹13'
+                                        : vehicle == 'auto'
+                                        ? 'From ₹15'
+                                        : 'From ₹40',
+                                    style: const TextStyle(fontSize: 11),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 22),
+
+                // PASSENGER COUNT
+                const Text(
+                  'Number of passengers',
+                  style: TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.w700,
+                    color: AppTheme.heading,
+                  ),
+                ),
+
+                const SizedBox(height: 8),
+
+                Row(
+                  children: [
+                    IconButton(
+                      onPressed: _passengers > 1
+                          ? () => setState(() => _passengers--)
+                          : null,
+                      icon: const Icon(Icons.remove_circle_outline),
+                    ),
+
+                    Text(
+                      '$_passengers',
+                      style: const TextStyle(
+                        fontSize: 18,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+
+                    IconButton(
+                      onPressed: _passengers < 6
+                          ? () => setState(() => _passengers++)
+                          : null,
+                      icon: const Icon(Icons.add_circle_outline),
+                    ),
+                  ],
+                ),
+
+                const SizedBox(height: 20),
+
+                // PICKUP TIME
+                const Text(
+                  'Pickup time',
+                  style: TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.w700,
+                    color: AppTheme.heading,
+                  ),
+                ),
+
+                const SizedBox(height: 8),
+
+                SegmentedButton<String>(
+                  segments: const [
+                    ButtonSegment(
+                      value: 'now',
+                      label: Text('Ride Now'),
+                      icon: Icon(Icons.flash_on_outlined),
+                    ),
+                    ButtonSegment(
+                      value: 'scheduled',
+                      label: Text('Schedule'),
+                      icon: Icon(Icons.schedule),
+                    ),
+                  ],
+                  selected: {_pickupType},
+                  onSelectionChanged: (values) {
+                    setState(() {
+                      _pickupType = values.first;
+                    });
+                  },
+                ),
+
+                // SCHEDULED PICKUP
+                if (_pickupType == 'scheduled') ...[
+                  const SizedBox(height: 12),
+
+                  _LocationTile(
+                    title: 'Scheduled pickup',
+                    value: _scheduleLabel(),
+                    icon: Icons.calendar_month_outlined,
+                    onTap: _chooseSchedule,
+                  ),
+                ],
+
+                const SizedBox(height: 22),
+
+                const Text(
+                  'Payment method',
+                  style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800),
+                ),
+                Card(
+                  elevation: 0,
+                  color: AppTheme.background,
+                  child: ListTile(
+                    leading: const Icon(
+                      Icons.payments_outlined,
+                      color: AppTheme.greenDark,
+                    ),
+                    title: const Text('Cash'),
+                    subtitle: const Text('Pay after the ride'),
+                    trailing: const Icon(Icons.chevron_right),
+                    onTap: () => showModalBottomSheet<void>(
+                      context: context,
+                      builder: (c) => SafeArea(
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            const ListTile(
+                              title: Text(
+                                'Select payment method',
+                                style: TextStyle(fontWeight: FontWeight.bold),
+                              ),
+                            ),
+                            ListTile(
+                              leading: const Icon(Icons.payments),
+                              title: const Text('Cash'),
+                              trailing: const Icon(
+                                Icons.check_circle,
+                                color: AppTheme.green,
+                              ),
+                              onTap: () => Navigator.pop(c),
+                            ),
+                            const ListTile(
+                              enabled: false,
+                              leading: Icon(Icons.qr_code),
+                              title: Text('UPI'),
+                              subtitle: Text('Coming soon'),
+                            ),
+                            const ListTile(
+                              enabled: false,
+                              leading: Icon(Icons.credit_card),
+                              title: Text('Card'),
+                              subtitle: Text('Coming soon'),
+                            ),
+                            const ListTile(
+                              enabled: false,
+                              leading: Icon(Icons.account_balance_wallet),
+                              title: Text('Veygo Wallet'),
+                              subtitle: Text('Coming soon'),
+                            ),
+                            const Padding(
+                              padding: EdgeInsets.all(16),
+                              child: Text(
+                                'Online payment integration is not yet available.',
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 20),
+                // ESTIMATED FARE CARD
+
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.all(18),
+                  decoration: BoxDecoration(
+                    color: AppTheme.background,
+                    borderRadius: BorderRadius.circular(15),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text(
+                        'Estimated fare',
+                        style: TextStyle(
+                          color: AppTheme.secondaryText,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+
+                      const SizedBox(height: 7),
+
+                      Text(
+                        '₹${_estimatedFare.toStringAsFixed(0)}',
+                        style: const TextStyle(
+                          color: AppTheme.greenDark,
+                          fontSize: 30,
+                          fontWeight: FontWeight.w900,
+                        ),
+                      ),
+
+                      const SizedBox(height: 5),
+
+                      Text(
+                        _pickup == null || _drop == null
+                            ? 'Select both locations to calculate your fare.'
+                            : 'Approx. ${_distanceKm.toStringAsFixed(2)} km · Final fare is calculated by the server.',
+                        style: const TextStyle(
+                          color: AppTheme.secondaryText,
+                          fontSize: 12,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+
+                const SizedBox(height: 24),
+
+                // CONFIRM BOOKING BUTTON
+                SizedBox(
+                  width: double.infinity,
+                  child: ElevatedButton(
+                    onPressed: _loading || _confirmingPayment
+                        ? null
+                        : _confirmBooking,
+                    child: _loading
+                        ? const SizedBox(
+                            height: 22,
+                            width: 22,
+                            child: CircularProgressIndicator(
+                              color: Colors.white,
+                              strokeWidth: 2,
+                            ),
+                          )
+                        : const Text('Confirm Booking'),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+// LOCATION SELECTION TILE
+
+class _LocationTile extends StatelessWidget {
+  final String title;
+  final String value;
+  final IconData icon;
+  final VoidCallback onTap;
+
+  const _LocationTile({
+    required this.title,
+    required this.value,
+    required this.icon,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(13),
+      child: Container(
+        width: double.infinity,
+        padding: const EdgeInsets.all(15),
+        decoration: BoxDecoration(
+          color: Colors.white,
+          border: Border.all(color: AppTheme.border),
+          borderRadius: BorderRadius.circular(13),
+        ),
+        child: Row(
+          children: [
+            Icon(icon, color: AppTheme.greenDark),
+
+            const SizedBox(width: 13),
+
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    title,
+                    style: const TextStyle(
+                      fontWeight: FontWeight.w700,
+                      color: AppTheme.heading,
+                    ),
+                  ),
+
+                  const SizedBox(height: 5),
+
+                  Text(
+                    value,
+                    style: const TextStyle(
+                      fontSize: 12,
+                      color: AppTheme.secondaryText,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+
+            const Icon(Icons.map_outlined, color: AppTheme.greenDark),
+          ],
+        ),
+      ),
+    );
+  }
+}

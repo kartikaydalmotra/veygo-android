@@ -1,0 +1,619 @@
+import 'dart:async';
+
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+
+import '../../../../core/network/api_client.dart';
+import '../../../../models/wallet_model.dart';
+import '../../../../services/wallet_controller.dart';
+import '../../../../services/wallet_service.dart';
+
+const _green = Color(0xFF02CA51);
+const _darkGreen = Color(0xFF00A943);
+const _background = Color(0xFFF2FAF5);
+const _heading = Color(0xFF111820);
+const _secondary = Color(0xFF64748B);
+
+class WalletScreen extends StatefulWidget {
+  const WalletScreen({super.key});
+
+  @override
+  State<WalletScreen> createState() => _WalletScreenState();
+}
+
+class _WalletScreenState extends State<WalletScreen>
+    with WidgetsBindingObserver {
+  late final WalletController _controller;
+  bool _foreground = true;
+
+  @override
+  void initState() {
+    super.initState();
+
+    WidgetsBinding.instance.addObserver(this);
+
+    _controller = WalletController(
+      WalletService(generation: ApiClient.instance.authenticationGeneration),
+    );
+
+    _controller.refresh();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    _foreground = state == AppLifecycleState.resumed;
+
+    if (_foreground) {
+      _controller.refresh();
+    } else {
+      _controller.hideFinancialData();
+    }
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _controller.dispose();
+    super.dispose();
+  }
+
+  Future<void> _openTransaction(WalletTransaction item) async {
+    if (_controller.sessionLost) return;
+
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => _TransactionDetailsScreen(
+          service: _controller.service,
+          transactionId: item.id,
+        ),
+      ),
+    );
+
+    if (mounted && _foreground) {
+      await _controller.refresh();
+    }
+  }
+
+  String _date(DateTime value) {
+    final local = value.toLocal();
+    final date = MaterialLocalizations.of(context).formatMediumDate(local);
+    final time = TimeOfDay.fromDateTime(local).format(context);
+
+    return '$date • $time';
+  }
+
+  Widget _balanceCard(WalletModel wallet) {
+    return Container(
+      padding: const EdgeInsets.all(24),
+      decoration: BoxDecoration(
+        color: _green,
+        borderRadius: BorderRadius.circular(26),
+        boxShadow: [
+          BoxShadow(
+            color: _green.withValues(alpha: 0.18),
+            blurRadius: 20,
+            offset: const Offset(0, 8),
+          ),
+        ],
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Row(
+            children: [
+              Expanded(
+                child: Text(
+                  'Available balance',
+                  style: TextStyle(
+                    color: Colors.white,
+                    fontSize: 15,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+              Icon(
+                Icons.account_balance_wallet_outlined,
+                color: Colors.white,
+                size: 28,
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          Text(
+            walletMoney(wallet.availablePaise),
+            style: const TextStyle(
+              color: Colors.white,
+              fontSize: 38,
+              fontWeight: FontWeight.w900,
+            ),
+          ),
+          const SizedBox(height: 14),
+          const Divider(color: Colors.white54),
+          _balanceLine('Total balance', walletMoney(wallet.balancePaise)),
+          const SizedBox(height: 8),
+          _balanceLine('Reserved funds', walletMoney(wallet.reservedPaise)),
+          const SizedBox(height: 20),
+          SizedBox(
+            width: double.infinity,
+            child: FilledButton.icon(
+              style: FilledButton.styleFrom(
+                disabledBackgroundColor: Colors.white,
+                disabledForegroundColor: _secondary,
+                padding: const EdgeInsets.symmetric(vertical: 15),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(16),
+                ),
+              ),
+              onPressed: null,
+              icon: const Icon(Icons.add_circle_outline),
+              label: const Text('Add Money • Coming soon'),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _balanceLine(String label, String value) {
+    return Row(
+      children: [
+        Expanded(
+          child: Text(label, style: const TextStyle(color: Colors.white)),
+        ),
+        Text(
+          value,
+          style: const TextStyle(
+            color: Colors.white,
+            fontWeight: FontWeight.w700,
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _paymentMethods(WalletModel wallet) {
+    return Card(
+      color: Colors.white,
+      elevation: 0,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+      child: Column(
+        children: [
+          ListTile(
+            leading: const Icon(Icons.payments_outlined, color: _darkGreen),
+            title: const Text('Cash'),
+            subtitle: Text(
+              wallet.cashEnabled
+                  ? 'Pay your driver directly'
+                  : 'Currently unavailable',
+            ),
+            trailing: Icon(
+              wallet.cashEnabled ? Icons.check_circle : Icons.lock_outline,
+              color: wallet.cashEnabled ? _darkGreen : _secondary,
+            ),
+          ),
+          const Divider(height: 1, indent: 16, endIndent: 16),
+          const ListTile(
+            leading: Icon(
+              Icons.account_balance_wallet_outlined,
+              color: _secondary,
+            ),
+            title: Text('Wallet ride payments'),
+            subtitle: Text('Coming soon'),
+            trailing: Icon(Icons.lock_outline),
+          ),
+          const Divider(height: 1, indent: 16, endIndent: 16),
+          const ListTile(
+            leading: Icon(Icons.credit_card, color: _secondary),
+            title: Text('UPI and cards'),
+            subtitle: Text('Coming soon'),
+            trailing: Icon(Icons.lock_outline),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _transactionTile(WalletTransaction item) {
+    final color = item.isCredit ? _darkGreen : _heading;
+
+    return Card(
+      color: Colors.white,
+      elevation: 0,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+      child: ListTile(
+        contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+        leading: CircleAvatar(
+          backgroundColor: _background,
+          child: Icon(
+            item.isCredit ? Icons.south_west : Icons.north_east,
+            color: color,
+          ),
+        ),
+        title: Text(
+          item.title,
+          style: const TextStyle(fontWeight: FontWeight.w700),
+        ),
+        subtitle: Text(
+          _date(item.createdAt),
+          style: const TextStyle(fontSize: 12),
+        ),
+        trailing: Text(
+          '${item.isCredit ? '+' : '-'}${walletMoney(item.amountPaise)}',
+          style: TextStyle(color: color, fontWeight: FontWeight.w800),
+        ),
+        onTap: () => _openTransaction(item),
+      ),
+    );
+  }
+
+  Widget _emptyHistory() {
+    return const Padding(
+      padding: EdgeInsets.symmetric(vertical: 36),
+      child: Column(
+        children: [
+          Icon(Icons.receipt_long_outlined, size: 48, color: _secondary),
+          SizedBox(height: 12),
+          Text(
+            'No transactions yet',
+            style: TextStyle(fontSize: 17, fontWeight: FontWeight.w700),
+          ),
+          SizedBox(height: 6),
+          Text(
+            'Your wallet activity will appear here.',
+            textAlign: TextAlign.center,
+            style: TextStyle(color: _secondary),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _message(String message, {bool retry = false}) {
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Icon(Icons.info_outline, color: _secondary, size: 42),
+            const SizedBox(height: 16),
+            Text(message, textAlign: TextAlign.center),
+            const SizedBox(height: 12),
+            if (retry)
+              FilledButton(
+                onPressed: _controller.refresh,
+                child: const Text('Try again'),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _body() {
+    if (!_foreground) {
+      return const SizedBox.shrink();
+    }
+
+    if (_controller.sessionLost) {
+      return _message('Please sign in again to access your wallet.');
+    }
+
+    if (_controller.loading) {
+      return const Center(child: CircularProgressIndicator());
+    }
+
+    final wallet = _controller.wallet;
+
+    if (wallet == null) {
+      return _message(
+        _controller.error ?? 'Wallet information unavailable.',
+        retry: true,
+      );
+    }
+
+    return RefreshIndicator(
+      onRefresh: _controller.refresh,
+      color: _darkGreen,
+      child: ListView(
+        physics: const AlwaysScrollableScrollPhysics(),
+        padding: const EdgeInsets.fromLTRB(18, 16, 18, 32),
+        children: [
+          const Text(
+            'My Wallet',
+            style: TextStyle(
+              fontSize: 28,
+              color: _heading,
+              fontWeight: FontWeight.w900,
+            ),
+          ),
+          const SizedBox(height: 6),
+          const Text(
+            'Manage your Veygo balance and payments.',
+            style: TextStyle(color: _secondary),
+          ),
+          const SizedBox(height: 20),
+          _balanceCard(wallet),
+          const SizedBox(height: 12),
+          const Text(
+            'Development wallet — real-money top-ups are not enabled.',
+            style: TextStyle(color: _secondary, fontSize: 12),
+          ),
+          if (wallet.status != 'active')
+            const Padding(
+              padding: EdgeInsets.only(top: 12),
+              child: Text('Your wallet is currently restricted.'),
+            ),
+          const SizedBox(height: 24),
+          const Text(
+            'Payment methods',
+            style: TextStyle(fontSize: 19, fontWeight: FontWeight.w800),
+          ),
+          const SizedBox(height: 8),
+          _paymentMethods(wallet),
+          const SizedBox(height: 24),
+          const Text(
+            'Transaction history',
+            style: TextStyle(fontSize: 19, fontWeight: FontWeight.w800),
+          ),
+          const SizedBox(height: 10),
+          if (_controller.transactions.isEmpty)
+            _emptyHistory()
+          else
+            ..._controller.transactions.map(_transactionTile),
+          if (_controller.error != null)
+            Padding(
+              padding: const EdgeInsets.all(12),
+              child: Text(_controller.error!),
+            ),
+          if (_controller.hasMore)
+            OutlinedButton(
+              onPressed: _controller.loadingMore ? null : _controller.loadMore,
+              child: Text(
+                _controller.loadingMore
+                    ? 'Loading...'
+                    : 'Load more transactions',
+              ),
+            ),
+          const SizedBox(height: 24),
+          const Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Icon(Icons.verified_user_outlined, color: _darkGreen, size: 18),
+              SizedBox(width: 8),
+              Flexible(
+                child: Text(
+                  'Balance verified by Veygo server',
+                  style: TextStyle(color: _secondary, fontSize: 12),
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ListenableBuilder(
+      listenable: _controller,
+      builder: (context, _) {
+        return Scaffold(
+          backgroundColor: _background,
+          appBar: AppBar(
+            backgroundColor: Colors.white,
+            foregroundColor: _heading,
+            centerTitle: true,
+            title: const Text(
+              'VEYGO',
+              style: TextStyle(
+                color: _green,
+                fontWeight: FontWeight.w900,
+                letterSpacing: 1,
+              ),
+            ),
+            actions: [
+              IconButton(
+                tooltip: 'Refresh wallet',
+                onPressed: _controller.loading || _controller.sessionLost
+                    ? null
+                    : _controller.refresh,
+                icon: const Icon(Icons.refresh),
+              ),
+            ],
+          ),
+          body: SafeArea(child: _body()),
+        );
+      },
+    );
+  }
+}
+
+class _TransactionDetailsScreen extends StatefulWidget {
+  final WalletService service;
+  final int transactionId;
+
+  const _TransactionDetailsScreen({
+    required this.service,
+    required this.transactionId,
+  });
+
+  @override
+  State<_TransactionDetailsScreen> createState() =>
+      _TransactionDetailsScreenState();
+}
+
+class _TransactionDetailsScreenState extends State<_TransactionDetailsScreen>
+    with WidgetsBindingObserver {
+  WalletTransaction? _transaction;
+  String? _error;
+  bool _loading = true;
+  bool _foreground = true;
+  int _request = 0;
+  Timer? _timer;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+
+    _timer = Timer.periodic(const Duration(milliseconds: 500), (_) {
+      if (!widget.service.isCurrent && mounted) {
+        _invalidate();
+      }
+    });
+
+    _load();
+  }
+
+  void _invalidate() {
+    _request++;
+
+    setState(() {
+      _transaction = null;
+      _loading = false;
+      _error = 'Please sign in again.';
+    });
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    _foreground = state == AppLifecycleState.resumed;
+
+    if (_foreground) {
+      _load();
+    } else {
+      _request++;
+      setState(() => _transaction = null);
+    }
+  }
+
+  Future<void> _load() async {
+    final request = ++_request;
+
+    setState(() {
+      _transaction = null;
+      _loading = true;
+      _error = null;
+    });
+
+    try {
+      final item = await widget.service.transaction(widget.transactionId);
+
+      if (!mounted || request != _request) return;
+
+      widget.service.ensureCurrent();
+
+      setState(() {
+        _transaction = item;
+        _loading = false;
+      });
+    } catch (_) {
+      if (!mounted || request != _request) return;
+
+      setState(() {
+        _loading = false;
+        _error = 'Unable to load transaction details.';
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _timer?.cancel();
+    _request++;
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final item = _transaction;
+
+    return Scaffold(
+      backgroundColor: _background,
+      appBar: AppBar(
+        title: const Text('Transaction details'),
+        backgroundColor: Colors.white,
+      ),
+      body: !_foreground
+          ? const SizedBox.shrink()
+          : !widget.service.isCurrent
+          ? const Center(child: Text('Please sign in again.'))
+          : _loading
+          ? const Center(child: CircularProgressIndicator())
+          : item == null
+          ? Center(
+              child: TextButton(
+                onPressed: _load,
+                child: Text(_error ?? 'Try again'),
+              ),
+            )
+          : ListView(
+              padding: const EdgeInsets.all(20),
+              children: [
+                const SizedBox(height: 20),
+                Icon(
+                  item.isCredit ? Icons.south_west : Icons.north_east,
+                  color: _darkGreen,
+                  size: 48,
+                ),
+                const SizedBox(height: 12),
+                Text(
+                  '${item.isCredit ? '+' : '-'}${walletMoney(item.amountPaise)}',
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(
+                    fontSize: 36,
+                    fontWeight: FontWeight.w900,
+                  ),
+                ),
+                Text(item.title, textAlign: TextAlign.center),
+                const SizedBox(height: 24),
+                Card(
+                  color: Colors.white,
+                  elevation: 0,
+                  child: Column(
+                    children: [
+                      ListTile(
+                        title: const Text('Transaction ID'),
+                        subtitle: Text('${item.id}'),
+                      ),
+                      ListTile(
+                        title: const Text('Reference'),
+                        subtitle: Text(item.reference),
+                        trailing: IconButton(
+                          tooltip: 'Copy reference',
+                          icon: const Icon(Icons.copy),
+                          onPressed: () {
+                            if (!widget.service.isCurrent) {
+                              return;
+                            }
+                            Clipboard.setData(
+                              ClipboardData(text: item.reference),
+                            );
+                          },
+                        ),
+                      ),
+                      ListTile(
+                        title: const Text('Date and time'),
+                        subtitle: Text(item.createdAt.toLocal().toString()),
+                      ),
+                      ListTile(
+                        title: const Text('Balance after transaction'),
+                        subtitle: Text(walletMoney(item.balanceAfterPaise)),
+                      ),
+                      if (item.isTest)
+                        const ListTile(
+                          leading: Icon(Icons.science_outlined),
+                          title: Text('Development transaction'),
+                          subtitle: Text('Not real money'),
+                        ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+    );
+  }
+}

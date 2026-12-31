@@ -1,0 +1,54 @@
+
+import 'package:dio/dio.dart';
+
+import '../core/network/api_client.dart';
+import '../models/tracking_model.dart';
+
+class TrackingService {
+  TrackingService({ApiClient? apiClient})
+      : _api = apiClient ?? ApiClient.instance;
+
+  final ApiClient _api;
+
+  Future<TrackingModel> getRideLocation(
+    int rideId,
+  ) async {
+    try {
+      final response = await _api.get(
+        'veygo/v1/tracking/$rideId',
+      );
+
+      dynamic body = response.data;
+
+      if (body is Map && body['data'] != null) {
+        body = body['data'];
+      }
+
+      if (body is! Map) {
+        throw Exception(
+          'Invalid tracking response.',
+        );
+      }
+
+      final json = Map<String, dynamic>.from(body);
+
+      return TrackingModel.fromJson(
+        json,
+        fallbackRideId: rideId,
+      );
+    } on DioException catch (error) {
+      final data = error.response?.data;
+
+      if (data is Map && data['message'] != null) {
+        throw Exception(
+          data['message'].toString(),
+        );
+      }
+
+      throw Exception(
+        error.message ??
+            'Unable to retrieve ride location.',
+      );
+    }
+  }
+}

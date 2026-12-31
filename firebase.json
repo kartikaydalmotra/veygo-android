@@ -1,0 +1,1 @@
+{"flutter":{"platforms":{"android":{"default":{"projectId":"veygo-ride","appId":"1:635902019741:android:6fdedfaa2dacec26b4ec74","fileOutput":"android/app/google-services.json"}},"dart":{"lib/firebase_options.dart":{"projectId":"veygo-ride","configurations":{"android":"1:635902019741:android:6fdedfaa2dacec26b4ec74","ios":"1:635902019741:ios:67c74394a2ec6139b4ec74"}}}}}}

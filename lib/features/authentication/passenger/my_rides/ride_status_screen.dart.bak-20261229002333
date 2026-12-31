@@ -1,0 +1,333 @@
+import 'dart:async';
+
+import '../widgets/passenger_trip_map.dart';
+import 'driver_map_preview.dart';
+
+import 'package:flutter/material.dart';
+
+import '../../../../core/theme/app_theme.dart';
+import '../../../../core/network/api_client.dart';
+import '../../../../models/ride_model.dart';
+import '../../../../services/booking_service.dart';
+import '../live_tracking/live_tracking_screen.dart';
+
+class RideStatusScreen extends StatefulWidget {
+  final RideModel ride;
+  const RideStatusScreen({super.key, required this.ride});
+  @override
+  State<RideStatusScreen> createState() => _RideStatusScreenState();
+}
+
+class _RideStatusScreenState extends State<RideStatusScreen>
+    with WidgetsBindingObserver {
+  final _service = BookingService();
+  final _api = ApiClient.instance;
+  late RideModel _ride;
+  late int _generation;
+  Timer? _timer;
+  bool _busy = false, _cancelling = false, _fresh = false, _foreground = true;
+  String? _error;
+  String get _status => _ride.status.trim().toLowerCase();
+  bool get _terminal =>
+      ['completed', 'cancelled', 'declined'].contains(_status);
+  bool get _trackable => [
+    'accepted',
+    'arriving',
+    'in_progress',
+    'ongoing',
+    'started',
+  ].contains(_status);
+  bool get _canCancel => ['pending', 'confirmed'].contains(_status);
+  bool get _authorized => _api.isAuthenticationCurrent(_generation);
+
+  @override
+  void initState() {
+    super.initState();
+    _ride = widget.ride;
+    _generation = _api.authenticationGeneration;
+    WidgetsBinding.instance.addObserver(this);
+    _timer = Timer.periodic(const Duration(seconds: 5), (_) => _refresh());
+    _refresh();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    _foreground = state == AppLifecycleState.resumed;
+    if (_foreground) _refresh();
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  Future<void> _refresh() async {
+    if (!mounted || _busy || _cancelling || !_foreground) return;
+    if (!_authorized) {
+      setState(() {
+        _fresh = false;
+        _error = 'Your sign-in session has changed.';
+      });
+      _timer?.cancel();
+      return;
+    }
+    _busy = true;
+    try {
+      final rides = await _service.getMyBookings();
+      if (!mounted || !_authorized) return;
+      final matches = rides.where((r) => r.id == widget.ride.id);
+      if (matches.isEmpty) throw Exception('Ride not available.');
+      setState(() {
+        _ride = matches.first;
+        _fresh = true;
+        _error = null;
+      });
+      if (_terminal) _timer?.cancel();
+    } catch (_) {
+      if (mounted)
+        setState(() {
+          _fresh = false;
+          _error = 'Unable to refresh ride. Please retry.';
+        });
+    } finally {
+      _busy = false;
+    }
+  }
+
+  Future<void> _cancel() async {
+    if (_cancelling || !_fresh || !_canCancel || !_authorized) return;
+    final confirmedRideId = _ride.id;
+    final confirmedStatus = _ride.status;
+    final confirmedFee =
+        _ride.paymentMethod == 'wallet' &&
+            ['accepted', 'arriving'].contains(_ride.status)
+        ? (_ride.reservedFarePaise < 1000 ? _ride.reservedFarePaise : 1000)
+        : 0;
+    final yes = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Cancel this ride?'),
+        content: Text(
+          confirmedFee > 0
+              ? 'A cancellation fee of INR ${(confirmedFee / 100).toStringAsFixed(2)} will be deducted from your wallet. The remaining reservation will be released.'
+              : 'Your booking request will be cancelled without a cancellation fee.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Keep ride'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Cancel ride'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || yes != true || !_authorized || !_canCancel || _cancelling)
+      return;
+    setState(() => _cancelling = true);
+    try {
+      if (_ride.id != confirmedRideId || _ride.status != confirmedStatus) {
+        throw Exception('Ride status changed. Please confirm again.');
+      }
+      await _service.cancelBooking(
+        confirmedRideId,
+        confirmedFeePaise: confirmedFee,
+      );
+    } catch (e) {
+      if (mounted && _authorized)
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text(e.toString())));
+    } finally {
+      if (mounted) {
+        setState(() => _cancelling = false);
+        await _refresh();
+      }
+    }
+  }
+
+  String get _headline {
+    switch (_status) {
+      case 'pending':
+        return _ride.scheduledTime?.isNotEmpty == true
+            ? 'Scheduled booking requested'
+            : 'Searching for a driver';
+      case 'confirmed':
+        return 'Booking confirmed';
+      case 'accepted':
+        return 'Driver assigned';
+      case 'arriving':
+        return 'Driver is on the way';
+      case 'in_progress':
+      case 'ongoing':
+      case 'started':
+        return 'Your ride is in progress';
+      case 'completed':
+        return 'Ride completed';
+      case 'cancelled':
+        return 'Ride cancelled';
+      default:
+        return _status.replaceAll('_', ' ');
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (!_authorized)
+      return const Scaffold(
+        body: Center(child: Text('Sign-in session changed. Return to home.')),
+      );
+    return Scaffold(
+      backgroundColor: AppTheme.white,
+      appBar: AppBar(
+        backgroundColor: AppTheme.white,
+        title: Text(_ride.displayId),
+        actions: [
+          IconButton(onPressed: _refresh, icon: const Icon(Icons.refresh)),
+        ],
+      ),
+      body: RefreshIndicator(
+        onRefresh: _refresh,
+        child: ListView(
+          physics: const AlwaysScrollableScrollPhysics(),
+          padding: const EdgeInsets.all(20),
+          children: [
+            PassengerTripMap(
+              pickup: _ride.pickupPoint,
+              destination: _ride.dropPoint,
+            ),
+            if (_fresh && _trackable) DriverMapPreview(rideId: _ride.id),
+            const SizedBox(height: 12),
+            Card(
+              color: AppTheme.white,
+              child: Padding(
+                padding: const EdgeInsets.all(24),
+                child: Column(
+                  children: [
+                    if (_fresh &&
+                        _status == 'pending' &&
+                        (_ride.scheduledTime?.isNotEmpty != true))
+                      const CircularProgressIndicator(color: AppTheme.green)
+                    else
+                      Icon(
+                        _terminal ? Icons.receipt_long : Icons.local_taxi,
+                        size: 48,
+                        color: AppTheme.greenDark,
+                      ),
+                    const SizedBox(height: 18),
+                    Text(
+                      _headline,
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(
+                        fontSize: 24,
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    Text(
+                      _error ??
+                          (_fresh
+                              ? 'Status verified by server'
+                              : 'Checking latest statusâ€¦'),
+                      textAlign: TextAlign.center,
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: 12),
+            Card(
+              color: AppTheme.white,
+              child: Column(
+                children: [
+                  ListTile(
+                    leading: const Icon(Icons.my_location),
+                    title: const Text('Pickup'),
+                    subtitle: Text(_ride.pickup),
+                  ),
+                  ListTile(
+                    leading: const Icon(Icons.location_on_outlined),
+                    title: const Text('Destination'),
+                    subtitle: Text(_ride.drop),
+                  ),
+                  ListTile(
+                    leading: const Icon(Icons.directions_car),
+                    title: Text(_ride.vehicle.toUpperCase()),
+                    subtitle: Text('${_ride.passengers} passenger(s)'),
+                  ),
+                  if (_ride.scheduledTime?.isNotEmpty == true)
+                    ListTile(
+                      leading: const Icon(Icons.schedule),
+                      title: const Text('Scheduled pickup'),
+                      subtitle: Text(_ride.scheduledTime!),
+                    ),
+                  if (_ride.driverName?.isNotEmpty == true)
+                    ListTile(
+                      leading: const Icon(Icons.person),
+                      title: const Text('Driver'),
+                      subtitle: Text(_ride.driverName!),
+                    ),
+                  if (_ride.bookingTime.isNotEmpty)
+                    ListTile(
+                      leading: const Icon(Icons.calendar_today),
+                      title: const Text('Booked at'),
+                      subtitle: Text(_ride.bookingTime),
+                    ),
+                  if (_ride.distanceKm != null)
+                    ListTile(
+                      leading: const Icon(Icons.route),
+                      title: const Text('Trip distance'),
+                      trailing: Text(
+                        '${_ride.distanceKm!.toStringAsFixed(2)} km',
+                      ),
+                    ),
+                  const ListTile(
+                    leading: Icon(Icons.payments_outlined),
+                    title: Text('Payment method'),
+                    subtitle: Text('Cash'),
+                  ),
+                  ListTile(
+                    title: Text(
+                      _ride.finalFare != null ? 'Final fare' : 'Estimated fare',
+                    ),
+                    trailing: Text(
+                      'â‚¹${(_ride.finalFare ?? _ride.estimatedFare).toStringAsFixed(0)}',
+                      style: const TextStyle(
+                        fontSize: 22,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 16),
+            if (_fresh && _trackable)
+              ElevatedButton.icon(
+                onPressed: () => Navigator.push(
+                  context,
+                  MaterialPageRoute<void>(
+                    builder: (_) => LiveTrackingScreen(rideId: _ride.id),
+                  ),
+                ),
+                icon: const Icon(Icons.map_outlined),
+                label: const Text('Track driver'),
+              ),
+            if (_fresh && _canCancel)
+              OutlinedButton(
+                onPressed: _cancelling ? null : _cancel,
+                child: Text(_cancelling ? 'Cancellingâ€¦' : 'Cancel booking'),
+              ),
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('Back'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}

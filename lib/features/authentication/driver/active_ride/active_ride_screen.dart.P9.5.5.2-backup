@@ -1,0 +1,1350 @@
+import '../../../safety/safety_screen.dart';
+import '../../../ratings/ride_rating_dialog.dart';
+
+import 'dart:async';
+
+import 'package:flutter/material.dart';
+import 'package:latlong2/latlong.dart';
+
+import '../../../../core/theme/app_theme.dart';
+import '../../../../models/ride_model.dart';
+import '../../../../services/driver_service.dart';
+import '../../../../services/driver_tracking_controller.dart';
+import '../../../../services/driver_dispatch_controller.dart';
+import '../../../../services/campus_location_service.dart';
+import '../../../../services/ride_alert_service.dart';
+import '../../../../services/ride_lifecycle_controller.dart';
+
+class ActiveRideScreen extends StatefulWidget {
+  final RideModel ride;
+
+  const ActiveRideScreen({super.key, required this.ride});
+
+  @override
+  State<ActiveRideScreen> createState() => _ActiveRideScreenState();
+}
+
+class _ActiveRideScreenState extends State<ActiveRideScreen>
+    with WidgetsBindingObserver {
+  final DriverService _driverService = DriverService();
+
+  final DriverTrackingController _tracking = DriverTrackingController.instance;
+
+  final DriverDispatchController _dispatch = DriverDispatchController.instance;
+
+  final RideAlertService _alerts = RideAlertService.instance;
+
+  final RideLifecycleController _lifecycle = RideLifecycleController.instance;
+  bool _ending = false;
+  bool _reactionScheduled = false;
+
+  late RideModel _ride;
+  late String _status;
+
+  bool _loading = false;
+  bool _verifying = false;
+  bool _verified = false;
+  bool _confirming = false;
+
+  String? _error;
+
+  // ACTIVE RIDE STATUS
+
+  bool get _isActive =>
+      const {'accepted', 'arriving', 'in_progress'}.contains(_status);
+
+  bool get _isCompleted => _status == 'completed';
+
+  bool get _trackingActive =>
+      _tracking.rideId == _ride.id && _tracking.isTracking;
+
+  // INITIALIZE ACTIVE RIDE
+
+  @override
+  void initState() {
+    super.initState();
+
+    _ride = widget.ride;
+
+    _status = _ride.status.trim().toLowerCase();
+
+    WidgetsBinding.instance.addObserver(this);
+
+    _lifecycle.addListener(_onLifecycleChanged);
+
+    _tracking.addListener(_onTrackingChanged);
+
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+
+      _alerts.stopAlert();
+
+      _dispatch.markRideActive(rideId: _ride.id);
+
+      unawaited(_verifyActiveRide());
+    });
+  }
+
+  // APP LIFECYCLE
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && _isActive && !_loading) {
+      unawaited(_verifyActiveRide());
+    }
+  }
+
+  // VERIFY USING THE AUTHORITATIVE LIFECYCLE ENDPOINT
+
+  Future<void> _verifyActiveRide() async {
+    if (!mounted || _verifying || _loading || _ending) return;
+    setState(() {
+      _verifying = true;
+      _verified = false;
+    });
+    try {
+      await _lifecycle.startMonitoring(rideId: _ride.id);
+      if (!mounted) return;
+      if (_lifecycle.rideId == _ride.id && !_lifecycle.hasEnded) {
+        await _lifecycle.refreshNow();
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          _verifying = false;
+        });
+        _onLifecycleChanged();
+      }
+    }
+  }
+
+  void _onLifecycleChanged() {
+    if (!mounted || _reactionScheduled) return;
+    _reactionScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _reactionScheduled = false;
+      if (!mounted || _lifecycle.rideId != _ride.id) return;
+      final ended = _lifecycle.hasEnded;
+      setState(() {
+        _verified = _lifecycle.canUpdateRide && !_loading;
+        if (ended) {
+          _status = _lifecycle.isCompleted
+              ? 'completed'
+              : _lifecycle.isCancelled
+              ? 'cancelled'
+              : 'unavailable';
+        } else if (!_loading && _lifecycle.canUpdateRide) {
+          final snapshot = _lifecycle.lifecycle;
+          if (snapshot != null) {
+            _ride = snapshot.ride ?? _ride;
+            _status = snapshot.status;
+          }
+        }
+        _error = _lifecycle.error;
+      });
+      if (ended) {
+        if (!_loading &&
+            !_confirming &&
+            !_verifying &&
+            !_lifecycle.isHandlingTerminalState) {
+          unawaited(_returnAfterEnd());
+        }
+      } else if (_verified && !_verifying && !_loading) {
+        unawaited(_startTracking());
+      }
+    });
+    WidgetsBinding.instance.ensureVisualUpdate();
+  }
+
+  Future<void> _returnAfterEnd() async {
+    if (!mounted ||
+        _ending ||
+        _loading ||
+        _confirming ||
+        ModalRoute.of(context)?.isCurrent != true)
+      return;
+    _ending = true;
+    if (_lifecycle.isCompleted) {
+      await _alerts.playCompletedFeedback();
+      if (!mounted) return;
+      _showMessage('Ride completed successfully!');
+
+      if (mounted &&
+          ModalRoute.of(context)?.isCurrent == true &&
+          _lifecycle.rideId == _ride.id &&
+          _lifecycle.isCompleted) {
+        try {
+          final submitted = await showRideRatingDialog(
+            context,
+            rideId: _ride.id,
+            ratingDriver: false,
+          );
+
+          if (mounted && submitted == true) {
+            _showMessage('Thank you for your rating!');
+          }
+        } catch (_) {
+          if (mounted) {
+            _showMessage('Rating unavailable.');
+          }
+        }
+      }
+
+      if (!mounted) return;
+    }
+    // The dashboard owns the cancellation dialog, avoiding duplicate alerts.
+    if (mounted && ModalRoute.of(context)?.isCurrent == true) {
+      Navigator.of(context).pop();
+    } else {
+      _ending = false;
+    }
+  }
+
+  // TRACKING STATE UPDATES
+
+  void _onTrackingChanged() {
+    if (!mounted) return;
+
+    setState(() {});
+  }
+
+  // START GPS SHARING
+
+  Future<void> _startTracking() async {
+    if (!mounted ||
+        !_isActive ||
+        !_verified ||
+        !_lifecycle.canUpdateRide ||
+        _lifecycle.rideId != _ride.id ||
+        _tracking.isStarting) {
+      return;
+    }
+
+    if (_tracking.rideId != null && _tracking.rideId != _ride.id) {
+      _showMessage('Another ride is currently being tracked.');
+
+      return;
+    }
+
+    if (_trackingActive) return;
+
+    await _tracking.startTracking(rideId: _ride.id);
+  }
+
+  // NEXT RIDE STATUS
+
+  String? get _nextStatus {
+    switch (_status) {
+      case 'accepted':
+        return 'arriving';
+
+      case 'arriving':
+        return 'in_progress';
+
+      case 'in_progress':
+        return 'completed';
+
+      default:
+        return null;
+    }
+  }
+
+  String get _actionLabel {
+    switch (_status) {
+      case 'accepted':
+        return 'START TOWARDS PICKUP';
+
+      case 'arriving':
+        return 'START RIDE';
+
+      case 'in_progress':
+        return 'COMPLETE RIDE';
+
+      default:
+        return 'RETURN TO DASHBOARD';
+    }
+  }
+
+  // STATUS DISPLAY
+
+  String get _statusTitle {
+    switch (_status) {
+      case 'accepted':
+        return 'Ride accepted';
+
+      case 'arriving':
+        return 'Heading towards pickup';
+
+      case 'in_progress':
+        return 'Ride in progress';
+
+      case 'completed':
+        return 'Ride completed';
+
+      case 'cancelled':
+        return 'Ride cancelled';
+
+      default:
+        return _status.replaceAll('_', ' ');
+    }
+  }
+
+  String get _statusDescription {
+    switch (_status) {
+      case 'accepted':
+        return 'Proceed towards the passenger pickup location.';
+
+      case 'arriving':
+        return 'Start the ride after picking up your passenger.';
+
+      case 'in_progress':
+        return 'Take your passenger to the destination safely.';
+
+      case 'completed':
+        return 'Your ride has been completed successfully.';
+
+      case 'cancelled':
+        return 'This ride is no longer active.';
+
+      default:
+        return 'Check your current ride status.';
+    }
+  }
+
+  // CONFIRM NEXT ACTION
+
+  Future<void> _handleNextAction() async {
+    if (_loading || _verifying || _confirming) {
+      return;
+    }
+
+    final nextStatus = _nextStatus;
+
+    if (nextStatus == null) {
+      if (_lifecycle.hasEnded) {
+        await _returnAfterEnd();
+        return;
+      }
+      Navigator.of(context).pop();
+      return;
+    }
+
+    if (!_verified || !_lifecycle.canUpdateRide) {
+      await _verifyActiveRide();
+      return;
+    }
+
+    if (nextStatus == 'in_progress' || nextStatus == 'completed') {
+      _confirming = true;
+
+      bool? confirmed;
+
+      try {
+        confirmed = await showDialog<bool>(
+          context: context,
+
+          builder: (dialogContext) {
+            final completing = nextStatus == 'completed';
+
+            return AlertDialog(
+              title: Text(completing ? 'Complete ride?' : 'Start ride?'),
+
+              content: Text(
+                completing
+                    ? 'Confirm that your passenger '
+                          'has reached the destination.'
+                    : 'Confirm that you have picked '
+                          'up your passenger.',
+              ),
+
+              actions: [
+                TextButton(
+                  onPressed: () {
+                    Navigator.pop(dialogContext, false);
+                  },
+
+                  child: const Text('Cancel'),
+                ),
+
+                ElevatedButton(
+                  onPressed: () {
+                    Navigator.pop(dialogContext, true);
+                  },
+
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: AppTheme.green,
+
+                    foregroundColor: Colors.white,
+                  ),
+
+                  child: const Text('Confirm'),
+                ),
+              ],
+            );
+          },
+        );
+      } finally {
+        _confirming = false;
+        _onLifecycleChanged();
+      }
+
+      if (confirmed != true || !mounted) {
+        return;
+      }
+    }
+
+    await _updateStatus(nextStatus);
+  }
+
+  // UPDATE STATUS AND REVERIFY EVEN IF THE RESPONSE IS LOST
+
+  bool get _canDriverCancel =>
+      !_loading &&
+      !_ending &&
+      _verified &&
+      _lifecycle.canUpdateRide &&
+      _lifecycle.rideId == _ride.id &&
+      _ride.paymentMethod == 'wallet' &&
+      ['accepted', 'arriving'].contains(_status);
+
+  Future<void> _confirmDriverCancellation() async {
+    if (!_canDriverCancel) return;
+
+    final rideId = _ride.id;
+
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Cancel this ride?'),
+        content: const Text(
+          'The passenger will not be charged. '
+          'Their full wallet reservation will be released.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Keep ride'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(backgroundColor: Colors.red.shade700),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Cancel ride'),
+          ),
+        ],
+      ),
+    );
+
+    if (!mounted ||
+        confirmed != true ||
+        !_canDriverCancel ||
+        _ride.id != rideId) {
+      return;
+    }
+
+    await _updateStatus('cancelled');
+  }
+
+  Future<void> _updateStatus(String nextStatus) async {
+    if (!mounted ||
+        _loading ||
+        _ending ||
+        !_verified ||
+        !_lifecycle.canUpdateRide ||
+        _lifecycle.rideId != _ride.id ||
+        (nextStatus == 'cancelled'
+            ? !_canDriverCancel
+            : nextStatus != _nextStatus))
+      return;
+
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+    try {
+      await _driverService.updateRideStatus(
+        rideId: _ride.id,
+        status: nextStatus,
+      );
+    } catch (error) {
+      if (mounted) {
+        _showMessage('Unable to confirm update. Checking ride status.');
+      }
+    } finally {
+      try {
+        if (_lifecycle.rideId == _ride.id && !_lifecycle.hasEnded) {
+          await _lifecycle.refreshNow();
+        }
+      } finally {
+        if (mounted) {
+          setState(() {
+            _loading = false;
+            _verified = false;
+          });
+          _onLifecycleChanged();
+        }
+      }
+    }
+  }
+
+  // CURRENT GPS PLACE NAME
+
+  String get _currentLocationName {
+    final position = _tracking.latestPosition;
+
+    if (!_trackingActive || position == null) {
+      return 'Waiting for GPS location...';
+    }
+
+    return CampusLocationService.resolve(
+      LatLng(position.latitude, position.longitude),
+    );
+  }
+
+  // SHOW MESSAGE
+
+  void _showMessage(String message) {
+    if (!mounted) return;
+
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(content: Text(message), behavior: SnackBarBehavior.floating),
+      );
+  }
+
+  // CLEANUP
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+
+    _lifecycle.removeListener(_onLifecycleChanged);
+
+    _tracking.removeListener(_onTrackingChanged);
+
+    // Do not stop GPS here.
+    // Tracking must continue when the driver
+    // returns to the dashboard mid-ride.
+
+    super.dispose();
+  }
+
+  // MAIN SCREEN
+
+  @override
+  Widget build(BuildContext context) {
+    return PopScope(
+      canPop: !_loading,
+
+      child: Scaffold(
+        backgroundColor: AppTheme.background,
+
+        appBar: AppBar(
+          backgroundColor: Colors.white,
+
+          foregroundColor: AppTheme.heading,
+
+          elevation: 0,
+
+          title: Text(
+            _ride.displayId,
+
+            style: const TextStyle(fontWeight: FontWeight.w800),
+          ),
+
+          actions: [
+            IconButton(
+              tooltip: 'Safety and emergency SOS',
+              icon: const Icon(
+                Icons.sos_rounded,
+                color: Color(0xFFDC2626),
+                size: 28,
+              ),
+              onPressed: () {
+                Navigator.of(context).push(
+                  MaterialPageRoute(
+                    builder: (_) => SafetyScreen(
+                      rideReference: (_verified && _isActive && _ride.id > 0)
+                          ? _ride.id.toString()
+                          : null,
+                    ),
+                  ),
+                );
+              },
+            ),
+            if (_canDriverCancel)
+              IconButton(
+                tooltip: 'Cancel ride',
+                color: Colors.red.shade700,
+                onPressed: _confirmDriverCancellation,
+                icon: const Icon(Icons.cancel_outlined),
+              ),
+            IconButton(
+              onPressed: _verifying || _loading ? null : _verifyActiveRide,
+
+              icon: const Icon(Icons.refresh_rounded),
+            ),
+          ],
+        ),
+
+        body: SafeArea(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.all(18),
+
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+
+              children: [
+                _buildStatusCard(),
+
+                const SizedBox(height: 16),
+
+                _buildRideProgress(),
+
+                const SizedBox(height: 16),
+
+                if (_error != null) ...[
+                  _buildErrorCard(),
+
+                  const SizedBox(height: 16),
+                ],
+
+                _buildRouteCard(),
+
+                const SizedBox(height: 16),
+
+                _buildFareCard(),
+
+                const SizedBox(height: 12),
+
+                _card(
+                  child: ListTile(
+                    leading: Icon(
+                      _ride.isWalletPayment
+                          ? Icons.account_balance_wallet_outlined
+                          : Icons.payments_outlined,
+                      color: AppTheme.greenDark,
+                    ),
+                    title: const Text(
+                      'Payment information',
+                      style: TextStyle(fontWeight: FontWeight.w800),
+                    ),
+                    subtitle: Text(
+                      _ride.paymentMethod == 'unknown'
+                          ? 'Verify payment method before collecting money.'
+                          : _ride.paymentLabel,
+                    ),
+                  ),
+                ),
+
+                const SizedBox(height: 16),
+
+                _buildTrackingCard(),
+
+                const SizedBox(height: 16),
+
+                _buildAvailabilityCard(),
+
+                const SizedBox(height: 20),
+              ],
+            ),
+          ),
+        ),
+
+        bottomNavigationBar: SafeArea(
+          top: false,
+
+          child: Container(
+            color: Colors.white,
+
+            padding: const EdgeInsets.all(18),
+
+            child: SizedBox(
+              height: 56,
+
+              child: ElevatedButton(
+                onPressed: _loading || _verifying ? null : _handleNextAction,
+
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: AppTheme.green,
+
+                  foregroundColor: Colors.white,
+
+                  elevation: 0,
+
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(15),
+                  ),
+                ),
+
+                child: _loading || _verifying
+                    ? const SizedBox(
+                        width: 24,
+                        height: 24,
+
+                        child: CircularProgressIndicator(
+                          color: Colors.white,
+
+                          strokeWidth: 2.5,
+                        ),
+                      )
+                    : Text(
+                        !_verified && _isActive ? 'VERIFY RIDE' : _actionLabel,
+
+                        style: const TextStyle(
+                          fontSize: 15,
+
+                          fontWeight: FontWeight.w800,
+
+                          letterSpacing: 0.4,
+                        ),
+                      ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  // STATUS CARD
+
+  Widget _buildStatusCard() {
+    return Container(
+      width: double.infinity,
+
+      padding: const EdgeInsets.all(22),
+
+      decoration: BoxDecoration(
+        color: AppTheme.heading,
+
+        borderRadius: BorderRadius.circular(20),
+      ),
+
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+
+        children: [
+          Row(
+            children: [
+              Container(
+                padding: const EdgeInsets.all(10),
+
+                decoration: BoxDecoration(
+                  color: AppTheme.green,
+
+                  borderRadius: BorderRadius.circular(12),
+                ),
+
+                child: Icon(
+                  _isCompleted
+                      ? Icons.check_circle_outline
+                      : Icons.navigation_rounded,
+
+                  color: Colors.white,
+
+                  size: 27,
+                ),
+              ),
+
+              const Spacer(),
+
+              Text(
+                _ride.displayId,
+
+                style: const TextStyle(
+                  color: Colors.white70,
+
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+            ],
+          ),
+
+          const SizedBox(height: 20),
+
+          Text(
+            _statusTitle,
+
+            style: const TextStyle(
+              color: Colors.white,
+
+              fontSize: 24,
+
+              fontWeight: FontWeight.w900,
+            ),
+          ),
+
+          const SizedBox(height: 8),
+
+          Text(
+            _statusDescription,
+
+            style: const TextStyle(
+              color: Colors.white70,
+
+              fontSize: 13,
+
+              height: 1.4,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  // RIDE PROGRESS TRACKER
+
+  Widget _buildRideProgress() {
+    final step = switch (_status) {
+      'accepted' => 0,
+      'arriving' => 1,
+      'in_progress' => 2,
+      'completed' => 3,
+      _ => -1,
+    };
+
+    return _card(
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+
+        children: [
+          _progressStep('Accepted', Icons.check, step >= 0),
+
+          _progressLine(step >= 1),
+
+          _progressStep('Pickup', Icons.location_on_outlined, step >= 1),
+
+          _progressLine(step >= 2),
+
+          _progressStep('On trip', Icons.directions_car_outlined, step >= 2),
+
+          _progressLine(step >= 3),
+
+          _progressStep('Done', Icons.flag_outlined, step >= 3),
+        ],
+      ),
+    );
+  }
+
+  Widget _progressStep(String label, IconData icon, bool reached) {
+    return Expanded(
+      flex: 3,
+
+      child: Column(
+        children: [
+          Container(
+            width: 38,
+            height: 38,
+
+            decoration: BoxDecoration(
+              color: reached ? AppTheme.green : Colors.grey.shade200,
+
+              shape: BoxShape.circle,
+            ),
+
+            child: Icon(
+              icon,
+
+              color: reached ? Colors.white : AppTheme.secondaryText,
+
+              size: 19,
+            ),
+          ),
+
+          const SizedBox(height: 7),
+
+          Text(
+            label,
+
+            textAlign: TextAlign.center,
+
+            style: TextStyle(
+              fontSize: 10,
+
+              fontWeight: FontWeight.w700,
+
+              color: reached ? AppTheme.greenDark : AppTheme.secondaryText,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _progressLine(bool reached) {
+    return Expanded(
+      child: Padding(
+        padding: const EdgeInsets.only(top: 18),
+
+        child: Container(
+          height: 3,
+
+          color: reached ? AppTheme.green : AppTheme.border,
+        ),
+      ),
+    );
+  }
+
+  // PICKUP AND DESTINATION CARD
+
+  Widget _buildRouteCard() {
+    return _card(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+
+        children: [
+          const Text(
+            'Trip details',
+
+            style: TextStyle(
+              fontSize: 18,
+
+              fontWeight: FontWeight.w800,
+
+              color: AppTheme.heading,
+            ),
+          ),
+
+          const SizedBox(height: 20),
+
+          _detailRow(
+            icon: Icons.radio_button_checked,
+
+            label: 'PICKUP',
+
+            value: CampusLocationService.cleanLabel(_ride.pickup),
+
+            color: AppTheme.greenDark,
+          ),
+
+          const Padding(
+            padding: EdgeInsets.only(left: 11),
+
+            child: SizedBox(
+              height: 22,
+
+              child: VerticalDivider(width: 2, thickness: 2),
+            ),
+          ),
+
+          _detailRow(
+            icon: Icons.location_on,
+
+            label: 'DESTINATION',
+
+            value: CampusLocationService.cleanLabel(_ride.drop),
+          ),
+
+          const Divider(height: 30),
+
+          _detailRow(
+            icon: Icons.people_outline,
+
+            label: 'PASSENGERS',
+
+            value: '${_ride.passengers}',
+          ),
+
+          const SizedBox(height: 16),
+
+          _detailRow(
+            icon: Icons.directions_car_outlined,
+
+            label: 'VEHICLE',
+
+            value: _ride.vehicle.toUpperCase(),
+          ),
+
+          if (_ride.distanceKm != null) ...[
+            const SizedBox(height: 16),
+
+            _detailRow(
+              icon: Icons.route_outlined,
+
+              label: 'TRIP DISTANCE',
+
+              value: '${_ride.distanceKm!.toStringAsFixed(2)} km',
+            ),
+          ],
+
+          if (_ride.scheduledTime != null &&
+              _ride.scheduledTime!.trim().isNotEmpty) ...[
+            const SizedBox(height: 16),
+
+            _detailRow(
+              icon: Icons.schedule,
+
+              label: 'SCHEDULED PICKUP',
+
+              value: _ride.scheduledTime!,
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  // FARE CARD
+
+  Widget _buildFareCard() {
+    final fare = _ride.finalFare ?? _ride.estimatedFare;
+
+    return _card(
+      child: Row(
+        children: [
+          Container(
+            padding: const EdgeInsets.all(13),
+
+            decoration: BoxDecoration(
+              color: AppTheme.background,
+
+              borderRadius: BorderRadius.circular(14),
+            ),
+
+            child: const Icon(
+              Icons.currency_rupee,
+
+              color: AppTheme.greenDark,
+
+              size: 30,
+            ),
+          ),
+
+          const SizedBox(width: 14),
+
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+
+              children: [
+                Text(
+                  _ride.finalFare != null ? 'Final fare' : 'Estimated fare',
+
+                  style: const TextStyle(
+                    color: AppTheme.secondaryText,
+
+                    fontSize: 13,
+                  ),
+                ),
+
+                const SizedBox(height: 5),
+
+                Text(
+                  'ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¹${fare.toStringAsFixed(2)}',
+
+                  style: const TextStyle(
+                    fontSize: 30,
+
+                    fontWeight: FontWeight.w900,
+
+                    color: AppTheme.greenDark,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  // GPS TRACKING CARD
+
+  Widget _buildTrackingCard() {
+    return _card(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+
+        children: [
+          Row(
+            children: [
+              Icon(
+                _trackingActive ? Icons.gps_fixed : Icons.gps_off,
+
+                color: _trackingActive ? AppTheme.greenDark : Colors.orange,
+
+                size: 25,
+              ),
+
+              const SizedBox(width: 10),
+
+              const Expanded(
+                child: Text(
+                  'Live location sharing',
+
+                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800),
+                ),
+              ),
+
+              Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 6,
+                ),
+
+                decoration: BoxDecoration(
+                  color: _trackingActive
+                      ? const Color(0xFFE8FAEF)
+                      : const Color(0xFFFFF4DF),
+
+                  borderRadius: BorderRadius.circular(20),
+                ),
+
+                child: Text(
+                  _trackingActive ? 'ACTIVE' : 'INACTIVE',
+
+                  style: TextStyle(
+                    fontSize: 10,
+
+                    fontWeight: FontWeight.w800,
+
+                    color: _trackingActive
+                        ? AppTheme.greenDark
+                        : Colors.orange.shade900,
+                  ),
+                ),
+              ),
+            ],
+          ),
+
+          const SizedBox(height: 12),
+
+          Text(
+            _isActive ? _tracking.message : 'Location sharing is stopped.',
+
+            style: const TextStyle(fontSize: 13, color: AppTheme.secondaryText),
+          ),
+
+          if (_trackingActive) ...[
+            const Divider(height: 26),
+
+            _detailRow(
+              icon: Icons.my_location,
+
+              label: 'CURRENT LOCATION',
+
+              value: _currentLocationName,
+
+              color: AppTheme.greenDark,
+            ),
+
+            const SizedBox(height: 12),
+
+            const Text(
+              'Location tracking continues when '
+              'you return to the dashboard.',
+
+              style: TextStyle(
+                fontSize: 12,
+
+                color: AppTheme.secondaryText,
+
+                height: 1.4,
+              ),
+            ),
+          ],
+
+          if (_isActive &&
+              _verified &&
+              !_trackingActive &&
+              !_tracking.isStarting) ...[
+            const SizedBox(height: 10),
+
+            OutlinedButton.icon(
+              onPressed: _startTracking,
+
+              icon: const Icon(Icons.refresh),
+
+              label: const Text('Restart GPS tracking'),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  // DISPATCH AVAILABILITY CARD
+
+  Widget _buildAvailabilityCard() {
+    return ListenableBuilder(
+      listenable: _dispatch,
+
+      builder: (context, child) {
+        final online = _dispatch.isOnline;
+
+        return _card(
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+
+            children: [
+              Icon(
+                online ? Icons.radio : Icons.power_settings_new,
+
+                color: online ? AppTheme.greenDark : AppTheme.secondaryText,
+              ),
+
+              const SizedBox(width: 12),
+
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+
+                  children: [
+                    const Text(
+                      'New ride requests paused',
+
+                      style: TextStyle(
+                        fontSize: 14,
+
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+
+                    const SizedBox(height: 6),
+
+                    Text(
+                      online
+                          ? 'You will resume receiving '
+                                'ride requests after '
+                                'completing this ride.'
+                          : 'You will remain offline '
+                                'after completing this ride.',
+
+                      style: const TextStyle(
+                        fontSize: 12,
+
+                        height: 1.4,
+
+                        color: AppTheme.secondaryText,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  // ERROR CARD
+
+  Widget _buildErrorCard() {
+    return Container(
+      width: double.infinity,
+
+      padding: const EdgeInsets.all(15),
+
+      decoration: BoxDecoration(
+        color: const Color(0xFFFFF1E5),
+
+        borderRadius: BorderRadius.circular(14),
+      ),
+
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+
+        children: [
+          Text(
+            _error ?? '',
+
+            style: TextStyle(
+              color: Colors.orange.shade900,
+
+              fontSize: 13,
+
+              height: 1.4,
+            ),
+          ),
+
+          const SizedBox(height: 8),
+
+          TextButton(
+            onPressed: _verifying || _loading ? null : _verifyActiveRide,
+
+            child: const Text('Verify ride again'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  // REUSABLE WHITE CARD
+
+  Widget _card({required Widget child}) {
+    return Container(
+      width: double.infinity,
+
+      padding: const EdgeInsets.all(17),
+
+      decoration: BoxDecoration(
+        color: Colors.white,
+
+        borderRadius: BorderRadius.circular(17),
+
+        border: Border.all(color: AppTheme.border),
+      ),
+
+      child: child,
+    );
+  }
+
+  // REUSABLE DETAIL ROW
+
+  Widget _detailRow({
+    required IconData icon,
+    required String label,
+    required String value,
+    Color color = AppTheme.heading,
+  }) {
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+
+      children: [
+        Icon(icon, color: color, size: 24),
+
+        const SizedBox(width: 13),
+
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+
+            children: [
+              Text(
+                label,
+
+                style: const TextStyle(
+                  fontSize: 10,
+
+                  letterSpacing: 0.5,
+
+                  fontWeight: FontWeight.w700,
+
+                  color: AppTheme.secondaryText,
+                ),
+              ),
+
+              const SizedBox(height: 5),
+
+              Text(
+                value,
+
+                style: const TextStyle(
+                  fontSize: 15,
+
+                  fontWeight: FontWeight.w700,
+
+                  color: AppTheme.heading,
+
+                  height: 1.3,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+}
